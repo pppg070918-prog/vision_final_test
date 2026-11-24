@@ -1,0 +1,16 @@
+blue_lo: [85, 40, 60]
+blue_hi: [135, 255, 255]
+blue_min_area: 100
+
+red_lo1: [0, 50, 140]
+red_hi1: [30, 255, 255]
+red_lo2: [170, 50, 140]
+red_hi2: [180, 255, 255]
+red_min_area: 20
+
+pair_height_ratio: 0.4
+pair_dy_ratio: 0.5
+pair_angle_max: 10.0
+pair_dx_min: 1.8
+pair_dx_max: 8.6
+large_ratio: 3.9

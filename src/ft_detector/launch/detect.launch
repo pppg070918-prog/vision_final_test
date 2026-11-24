@@ -1,0 +1,5 @@
+<launch>
+  <node pkg="ft_detector" type="image_node" name="image_node" output="screen">
+    <rosparam command="load" file="$(find ft_detector)/config/ft_detector.yaml"/>
+  </node>
+</launch>

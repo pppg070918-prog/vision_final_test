@@ -1,0 +1,12 @@
+build/
+devel/
+install/
+log/
+*.bag
+*.mp4
+*.avi
+.vscode/
+*.swp
+*~
+__pycache__/
+*.pyc
