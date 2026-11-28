@@ -14,3 +14,10 @@ pair_angle_max: 10.0
 pair_dx_min: 1.8
 pair_dx_max: 8.6
 large_ratio: 3.9
+
+
+track_alpha: 0.2
+track_beta: 0.003
+track_gate: 1.0
+track_predict_T: 0.1
+track_timeout: 0.5

@@ -20,6 +20,7 @@ find_package(catkin REQUIRED COMPONENTS
   message_generation
   std_msgs
   dynamic_reconfigure
+  visualization_msgs
 )
 
 find_package(OpenCV REQUIRED)
@@ -62,6 +63,7 @@ add_message_files(
    FILES
    Detection.msg
    Detections.msg
+   Track.msg
  )
 
 ## Generate services in the 'srv' folder
@@ -125,7 +127,6 @@ catkin_package(
   roscpp 
   rospy 
   sensor_msgs
-  
   geometry_msgs
   message_runtime
   std_msgs
@@ -161,6 +162,10 @@ include_directories(
 add_executable(image_node src/image_node.cpp)
 
 add_dependencies(image_node ${PROJECT_NAME}_gencfg)
+
+add_executable(tracker_node src/tracker_node.cpp)
+target_link_libraries(tracker_node ${catkin_LIBRARIES} ${OpenCV_LIBS})
+add_dependencies(tracker_node ${PROJECT_NAME}_generate_messages_cpp)
 
 ## Rename C++ executable without prefix
 ## The above recommended prefix causes long target names, the following renames the
