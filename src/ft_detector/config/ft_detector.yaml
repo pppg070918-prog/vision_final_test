@@ -35,3 +35,25 @@ target_timeout: 0.8
 target_predict_T: 0.2
 target_phase_alpha: 0.5
 target_omega_alpha: 0.3
+
+image_topic: /hk_camera/image_raw
+camera_info_topic: /hk_camera/camera_info
+image_transport_hint: compressed
+debug_image_topic: /ft/debug/image
+detection_topic: /ft/detection
+track_topic: /ft/track
+track_marker_topic: /ft/debug/marker
+target_topic: /ft/target
+target_marker_topic: /ft/debug/target_markers
+
+message_queue_size: 1
+
+small_armor_width: 0.120
+small_armor_height: 0.125
+large_armor_width: 0.235
+large_armor_height: 0.127
+pnp_axis_length: 0.05
+
+target_center_gain: 0.15
+target_velocity_gain: 0.10
+target_armor_velocity_gain: 0.20

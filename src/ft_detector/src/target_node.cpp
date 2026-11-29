@@ -16,6 +16,9 @@ double g_target_timeout = 0.8;
 double g_prediction_time = 0.2;
 double g_phase_correction_gain = 0.5;
 double g_angular_velocity_gain = 0.3;
+double g_center_correction_gain = 0.15;
+double g_center_velocity_gain = 0.10;
+double g_armor_velocity_gain = 0.20;
 
 bool g_target_valid = false;
 int g_target_id = -1;
@@ -320,13 +323,15 @@ void detectionCallback(const ft_detector::DetectionsConstPtr& msg)
           armor_z -
           g_rotation_radius * sin(g_rotation_phase);
 
-      const double center_correction_gain = 0.15;
       g_car_center_x +=
-          center_correction_gain * (measured_center_x - g_car_center_x);
+          g_center_correction_gain *
+          (measured_center_x - g_car_center_x);
       g_car_center_y +=
-          center_correction_gain * (measured_center_y - g_car_center_y);
+          g_center_correction_gain *
+          (measured_center_y - g_car_center_y);
       g_car_center_z +=
-          center_correction_gain * (measured_center_z - g_car_center_z);
+          g_center_correction_gain *
+          (measured_center_z - g_car_center_z);
 
       if (elapsed_seconds > 1e-4) {
         const double measured_center_velocity_x =
@@ -337,27 +342,30 @@ void detectionCallback(const ft_detector::DetectionsConstPtr& msg)
             (g_car_center_z - old_center_z) / elapsed_seconds;
 
         g_car_velocity_x +=
-            0.1 * (measured_center_velocity_x -
-                   g_car_velocity_x);
+            g_center_velocity_gain *
+            (measured_center_velocity_x - g_car_velocity_x);
         g_car_velocity_y +=
-            0.1 * (measured_center_velocity_y -
-                   g_car_velocity_y);
+            g_center_velocity_gain *
+            (measured_center_velocity_y - g_car_velocity_y);
         g_car_velocity_z +=
-            0.1 * (measured_center_velocity_z -
-                   g_car_velocity_z);
+            g_center_velocity_gain *
+            (measured_center_velocity_z - g_car_velocity_z);
 
         g_armor_velocity_x +=
-            0.2 * ((armor_x - g_last_armor_x) /
-                    elapsed_seconds -
-                   g_armor_velocity_x);
+            g_armor_velocity_gain *
+            ((armor_x - g_last_armor_x) /
+                 elapsed_seconds -
+             g_armor_velocity_x);
         g_armor_velocity_y +=
-            0.2 * ((armor_y - g_last_armor_y) /
-                    elapsed_seconds -
-                   g_armor_velocity_y);
+            g_armor_velocity_gain *
+            ((armor_y - g_last_armor_y) /
+                 elapsed_seconds -
+             g_armor_velocity_y);
         g_armor_velocity_z +=
-            0.2 * ((armor_z - g_last_armor_z) /
-                    elapsed_seconds -
-                   g_armor_velocity_z);
+            g_armor_velocity_gain *
+            ((armor_z - g_last_armor_z) /
+                 elapsed_seconds -
+             g_armor_velocity_z);
       }
 
       g_last_armor_x = armor_x;
@@ -433,6 +441,36 @@ int main(int argc, char** argv)
       "target_phase_alpha", g_phase_correction_gain, 0.5);
   private_node_handle.param(
       "target_omega_alpha", g_angular_velocity_gain, 0.3);
+  private_node_handle.param(
+      "target_center_gain",
+      g_center_correction_gain,
+      0.15);
+  private_node_handle.param(
+      "target_velocity_gain",
+      g_center_velocity_gain,
+      0.10);
+  private_node_handle.param(
+      "target_armor_velocity_gain",
+      g_armor_velocity_gain,
+      0.20);
+
+  string detection_topic;
+  string target_topic;
+  string target_marker_topic;
+  int message_queue_size = 1;
+
+  private_node_handle.param(
+      "detection_topic",
+      detection_topic,
+      string("/ft/detection"));
+  private_node_handle.param(
+      "target_topic", target_topic, string("/ft/target"));
+  private_node_handle.param(
+      "target_marker_topic",
+      target_marker_topic,
+      string("/ft/debug/target_markers"));
+  private_node_handle.param(
+      "message_queue_size", message_queue_size, 1);
 
   if (g_rotation_radius < 0.05) {
     ROS_FATAL("target_radius must be at least 0.05 m");
@@ -441,15 +479,17 @@ int main(int argc, char** argv)
 
   g_target_publisher =
       node_handle.advertise<ft_detector::TargetSelect>(
-          "/ft/target", 1);
+          target_topic, message_queue_size);
 
   g_target_marker_publisher =
       node_handle.advertise<visualization_msgs::MarkerArray>(
-        "/ft/debug/target_markers", 1);
+          target_marker_topic, message_queue_size);
 
   ros::Subscriber detection_subscriber =
       node_handle.subscribe(
-          "/ft/detection", 1, detectionCallback);
+          detection_topic,
+          message_queue_size,
+          detectionCallback);
 
   ROS_INFO_STREAM(
       "target node started, radius=" << g_rotation_radius

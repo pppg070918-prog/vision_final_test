@@ -19,6 +19,8 @@
 #include <boost/bind.hpp>
 #include "nn_detector.h"
 #include <memory>
+#include <chrono>
+
 
 using namespace cv;  
 using namespace std;  
@@ -31,6 +33,12 @@ unique_ptr<NNDetector> g_neural_detector;
 
 string g_detector_mode = "traditional";
 string g_nn_model_path;
+
+double g_small_armor_width = 0.120;
+double g_small_armor_height = 0.125;
+double g_large_armor_width = 0.235;
+double g_large_armor_height = 0.127;
+double g_pnp_axis_length = 0.05;
 
 float g_nn_color_threshold = 0.5f;
 float g_nn_number_threshold = 0.5f;
@@ -325,8 +333,38 @@ void cameraInfoCallback(const sensor_msgs::CameraInfoConstPtr& msg)
     << " D_size=" << msg->D.size());
 } 
 
+void logPipelineLatency(double elapsed_ms)
+{
+  static vector<double> duration_samples;
+  duration_samples.push_back(elapsed_ms);
+
+  if (duration_samples.size() < 100)
+    return;
+
+  vector<double> sorted_samples = duration_samples;
+  sort(sorted_samples.begin(), sorted_samples.end());
+
+  double total_ms = 0.0;
+  for (double duration : sorted_samples)
+    total_ms += duration;
+
+  const double average_ms =
+      total_ms / sorted_samples.size();
+  const size_t p95_index = static_cast<size_t>(
+      ceil(0.95 * sorted_samples.size())) - 1;
+
+  ROS_INFO_STREAM(
+      "Pipeline latency mode=" << g_detector_mode
+      << " count=" << sorted_samples.size()
+      << " avg=" << average_ms << " ms"
+      << " p95=" << sorted_samples[p95_index] << " ms");
+
+  duration_samples.clear();
+}
+
 void imageCallback(const sensor_msgs::ImageConstPtr& msg)
 {  
+  const auto frame_start = chrono::steady_clock::now();
   cv_bridge::CvImageConstPtr cv_image;
  
   try {
@@ -408,18 +446,27 @@ void imageCallback(const sensor_msgs::ImageConstPtr& msg)
     }
   }
 
+  const float small_half_width =
+      static_cast<float>(g_small_armor_width * 0.5);
+  const float small_half_height =
+      static_cast<float>(g_small_armor_height * 0.5);
+  const float large_half_width =
+      static_cast<float>(g_large_armor_width * 0.5);
+  const float large_half_height =
+      static_cast<float>(g_large_armor_height * 0.5);
+
   vector<Point3f> small_armor_object_points = {
-    Point3f(-0.060f, -0.0625f, 0),
-    Point3f( 0.060f, -0.0625f, 0),
-    Point3f( 0.060f,  0.0625f, 0),
-    Point3f(-0.060f,  0.0625f, 0)
+    Point3f(-small_half_width, -small_half_height, 0),
+    Point3f( small_half_width, -small_half_height, 0),
+    Point3f( small_half_width,  small_half_height, 0),
+    Point3f(-small_half_width,  small_half_height, 0)
   };
 
   vector<Point3f> large_armor_object_points = {
-    Point3f(-0.1175f, -0.0635f, 0),
-    Point3f( 0.1175f, -0.0635f, 0),
-    Point3f( 0.1175f,  0.0635f, 0),
-    Point3f(-0.1175f,  0.0635f, 0)
+    Point3f(-large_half_width, -large_half_height, 0),
+    Point3f( large_half_width, -large_half_height, 0),
+    Point3f( large_half_width,  large_half_height, 0),
+    Point3f(-large_half_width,  large_half_height, 0)
   };
 
   
@@ -506,11 +553,13 @@ void imageCallback(const sensor_msgs::ImageConstPtr& msg)
         << " large_reprojection_error=" << large_reprojection_error
         << " large=" << armor.is_large);
 	 
+      const float axis_length =
+          static_cast<float>(g_pnp_axis_length);
       vector<Point3f> coordinate_axis_object_points = {
       Point3f(0, 0, 0),
-      Point3f(0.05f, 0, 0),
-      Point3f(0, 0.05f, 0),
-      Point3f(0, 0, 0.05f)
+      Point3f(axis_length, 0, 0),
+      Point3f(0, axis_length, 0),
+      Point3f(0, 0, axis_length)
       };
       
       vector<Point2f> projected_axis_points;
@@ -640,6 +689,12 @@ void imageCallback(const sensor_msgs::ImageConstPtr& msg)
   g_debug_image_publisher.publish(
       *cv_bridge::CvImage(
           msg->header, "bgr8", debug_image).toImageMsg());
+
+  const auto frame_end = chrono::steady_clock::now();
+  const double elapsed_ms =
+      chrono::duration<double, milli>(
+          frame_end - frame_start).count();
+  logPipelineLatency(elapsed_ms);
 }
 
 void dynamicReconfigureCallback(ft_detector::DetectorConfig& config, uint32_t level)
@@ -731,6 +786,46 @@ int main(int argc, char** argv)
   private_node_handle.param(
       "large_ratio", g_large_armor_spacing_ratio, 3.9);
 
+  string image_topic;
+  string camera_info_topic;
+  string image_transport_hint;
+  string debug_image_topic;
+  string detection_topic;
+  int message_queue_size = 1;
+
+  private_node_handle.param(
+      "image_topic",
+      image_topic,
+      string("/hk_camera/image_raw"));
+  private_node_handle.param(
+      "camera_info_topic",
+      camera_info_topic,
+      string("/hk_camera/camera_info"));
+  private_node_handle.param(
+      "image_transport_hint",
+      image_transport_hint,
+      string("compressed"));
+  private_node_handle.param(
+      "debug_image_topic",
+      debug_image_topic,
+      string("/ft/debug/image"));
+  private_node_handle.param(
+      "detection_topic",
+      detection_topic,
+      string("/ft/detection"));
+  private_node_handle.param(
+      "message_queue_size", message_queue_size, 1);
+  private_node_handle.param(
+      "small_armor_width", g_small_armor_width, 0.120);
+  private_node_handle.param(
+      "small_armor_height", g_small_armor_height, 0.125);
+  private_node_handle.param(
+      "large_armor_width", g_large_armor_width, 0.235);
+  private_node_handle.param(
+      "large_armor_height", g_large_armor_height, 0.127);
+  private_node_handle.param(
+      "pnp_axis_length", g_pnp_axis_length, 0.05);
+
   private_node_handle.param(
       "detector_mode",
       g_detector_mode,
@@ -783,25 +878,26 @@ int main(int argc, char** argv)
       node_handle);
 
   g_debug_image_publisher =
-      image_transport_interface.advertise("/ft/debug/image", 1);
+      image_transport_interface.advertise(
+          debug_image_topic, message_queue_size);
   g_detection_publisher =
       node_handle.advertise<ft_detector::Detections>(
-          "/ft/detection", 1);
+          detection_topic, message_queue_size);
 
   image_transport::TransportHints transport_hints(
-      "compressed",
+      image_transport_hint,
       ros::TransportHints(),
       node_handle);
   image_transport::Subscriber image_subscriber =
       image_transport_interface.subscribe(
-          "/hk_camera/image_raw",
-          1,
+          image_topic,
+          message_queue_size,
           imageCallback,
           transport_hints);
   ros::Subscriber camera_info_subscriber =
       node_handle.subscribe(
-          "/hk_camera/camera_info",
-          1,
+          camera_info_topic,
+          message_queue_size,
           cameraInfoCallback);
   dynamic_reconfigure::Server<ft_detector::DetectorConfig>
       reconfigure_server;

@@ -3,6 +3,9 @@
 #include <ft_detector/Track.h>
 #include <visualization_msgs/Marker.h>
 #include <cmath>
+#include <string>
+
+using namespace std;
 
 ros::Publisher g_track_publisher;
 ros::Publisher g_marker_publisher;
@@ -196,14 +199,35 @@ int main(int argc, char** argv)
   private_node_handle.param(
       "track_timeout", g_track_timeout, g_track_timeout);
 
+  string detection_topic;
+  string track_topic;
+  string track_marker_topic;
+  int message_queue_size = 1;
+
+  private_node_handle.param(
+      "detection_topic",
+      detection_topic,
+      string("/ft/detection"));
+  private_node_handle.param(
+      "track_topic", track_topic, string("/ft/track"));
+  private_node_handle.param(
+      "track_marker_topic",
+      track_marker_topic,
+      string("/ft/debug/marker"));
+  private_node_handle.param(
+      "message_queue_size", message_queue_size, 1);
+
   g_track_publisher =
-      node_handle.advertise<ft_detector::Track>("/ft/track", 1);
+      node_handle.advertise<ft_detector::Track>(
+          track_topic, message_queue_size);
   g_marker_publisher =
       node_handle.advertise<visualization_msgs::Marker>(
-          "/ft/debug/marker", 1);
+          track_marker_topic, message_queue_size);
   ros::Subscriber detection_subscriber =
       node_handle.subscribe(
-          "/ft/detection", 1, detectionCallback);
+          detection_topic,
+          message_queue_size,
+          detectionCallback);
 
   ros::spin();
   return 0;
