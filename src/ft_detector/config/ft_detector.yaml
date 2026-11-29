@@ -21,3 +21,17 @@ track_beta: 0.003
 track_gate: 1.0
 track_predict_T: 0.1
 track_timeout: 0.5
+
+detector_mode: nn
+
+nn_color_threshold: 0.5
+nn_number_threshold: 0.5
+nn_confidence_threshold: 0.5
+nn_nms_iou: 0.45
+
+target_radius: 0.25
+target_gate: 1.0
+target_timeout: 0.8
+target_predict_T: 0.2
+target_phase_alpha: 0.5
+target_omega_alpha: 0.3

@@ -17,187 +17,307 @@
 #include <dynamic_reconfigure/server.h>
 #include <ft_detector/DetectorConfig.h>
 #include <boost/bind.hpp>
+#include "nn_detector.h"
+#include <memory>
 
 using namespace cv;  
 using namespace std;  
 
-image_transport::Publisher g_pub;
-sensor_msgs::CameraInfoConstPtr g_info;
-ros::Publisher g_det_pub;
+image_transport::Publisher g_debug_image_publisher;
+sensor_msgs::CameraInfoConstPtr g_camera_info;
+ros::Publisher g_detection_publisher;
+
+unique_ptr<NNDetector> g_neural_detector;
+
+string g_detector_mode = "traditional";
+string g_nn_model_path;
+
+float g_nn_color_threshold = 0.5f;
+float g_nn_number_threshold = 0.5f;
+float g_nn_confidence_threshold = 0.5f;
+float g_nn_nms_iou = 0.45f;
 
 struct Bar {
-  RotatedRect rect;
-  Point2f c;
-  float w, h, angle;
-  bool red;
+  RotatedRect rotated_rect;
+  Point2f center;
+  float width;
+  float height;
+  float angle;
+  bool is_red;
 };  
-Scalar g_blue_lo(85, 40, 60);
-Scalar g_blue_hi(135, 255, 255);
-int g_blue_min_area = 15;
+Scalar g_blue_lower(85, 40, 60);
+Scalar g_blue_upper(135, 255, 255);
+int g_blue_minimum_area = 15;
 
-Scalar g_red_lo1(0, 50, 140), g_red_hi1(30, 255, 255);
-Scalar g_red_lo2(170, 50, 140), g_red_hi2(180, 255, 255);
-int g_red_min_area = 20;
+Scalar g_red_lower_1(0, 50, 140), g_red_upper_1(30, 255, 255);
+Scalar g_red_lower_2(170, 50, 140), g_red_upper_2(180, 255, 255);
+int g_red_minimum_area = 20;
 
-double g_pair_height_ratio = 0.4f;
-double g_pair_dy_ratio = 0.5f;
-double g_pair_angle_max = 10.0f;
-double g_pair_dx_min = 1.8f;
-double g_pair_dx_max = 8.6f;
-double g_large_ratio = 3.9f;
+double g_max_bar_height_difference_ratio = 0.4f;
+double g_max_bar_vertical_offset_ratio = 0.5f;
+double g_max_bar_angle_difference = 10.0f;
+double g_min_bar_spacing_ratio = 1.8f;
+double g_max_bar_spacing_ratio = 8.6f;
+double g_large_armor_spacing_ratio = 3.9f;
 
-float angleDiff(float a, float b)
+float angleDifference(float first_angle, float second_angle)
 {  
-  float d = fabs(a - b);
-  return d < 180.0f - d ? d : 180.0f - d;
+  const float direct_difference =
+      fabs(first_angle - second_angle);
+  return direct_difference < 180.0f - direct_difference
+      ? direct_difference
+      : 180.0f - direct_difference;
 }  
 
-void findBars(const Mat& mask, bool red, vector<Bar>& out, double min_area)
+void extractLightBars(const Mat& mask_image,
+                      bool is_red,
+                      vector<Bar>& light_bars,
+                      double minimum_area)
 { 
   vector<vector<Point>> contours;
-  findContours(mask.clone(), contours, RETR_EXTERNAL, CHAIN_APPROX_SIMPLE);
+  findContours(
+      mask_image.clone(),
+      contours,
+      RETR_EXTERNAL,
+      CHAIN_APPROX_SIMPLE);
 
-  for (const auto& c : contours) {
-    if (contourArea(c) < min_area)
+  for (const auto& contour : contours) {
+    if (contourArea(contour) < minimum_area)
       continue;  
 
-    RotatedRect r = minAreaRect(c);
-    float w = r.size.width, h = r.size.height, a = r.angle;  
-    if (w > h) {  
-      swap(w, h);  
-      a += 90.0f;  
+    const RotatedRect rotated_rectangle =
+        minAreaRect(contour);
+    float bar_width = rotated_rectangle.size.width;
+    float bar_height = rotated_rectangle.size.height;
+    float bar_angle = rotated_rectangle.angle;
+
+    if (bar_width > bar_height) {
+      swap(bar_width, bar_height);
+      bar_angle += 90.0f;
     } 
-    while (a >= 90.0f)  
-      a -= 180.0f;  
-    while (a < -90.0f) 
-      a += 180.0f; 
+    while (bar_angle >= 90.0f)
+      bar_angle -= 180.0f;
+    while (bar_angle < -90.0f)
+      bar_angle += 180.0f;
 
-    if (h / w < 2.0f)
+    if (bar_height / bar_width < 2.0f)
       continue; 
-    if (contourArea(c) / (w * h) < 0.3f)
+    if (contourArea(contour) /
+        (bar_width * bar_height) < 0.3f) {
       continue;  
+    }
 
-    Bar b;
-    b.rect = r;
-    b.c = r.center;
-    b.w = w;
-    b.h = h;
-    b.angle = a;
-    b.red = red;
-    out.push_back(b);
+    Bar light_bar;
+    light_bar.rotated_rect = rotated_rectangle;
+    light_bar.center = rotated_rectangle.center;
+    light_bar.width = bar_width;
+    light_bar.height = bar_height;
+    light_bar.angle = bar_angle;
+    light_bar.is_red = is_red;
+    light_bars.push_back(light_bar);
   } 
 }  
 struct Armor { 
-  Rect box;
-  bool red;
-  bool large;
-  Point2f pts[4];
+  Rect bounding_box;
+  bool is_red;
+  bool is_large;
+  Point2f corners[4];
+
+  int number = -1;       // -1 表示传统模式没有编号
+  float confidence = 1.0f;
 };  
 
-void barEnds(const Bar& b, Point2f& top, Point2f& bottom)
+void getLightBarEndpoints(const Bar& light_bar,
+                          Point2f& top_point,
+                          Point2f& bottom_point)
 {
-  Point2f p[4];
-  b.rect.points(p);
+  Point2f rectangle_corners[4];
+  light_bar.rotated_rect.points(rectangle_corners);
 
-  float e01 = norm(p[0] - p[1]);
-  float e12 = norm(p[1] - p[2]);
+  const float first_edge_length =
+      norm(rectangle_corners[0] - rectangle_corners[1]);
+  const float second_edge_length =
+      norm(rectangle_corners[1] - rectangle_corners[2]);
 
-  if (e01 < e12) {
-    top = 0.5f * (p[0] + p[1]);
-    bottom = 0.5f * (p[2] + p[3]);
+  if (first_edge_length < second_edge_length) {
+    top_point =
+        0.5f * (rectangle_corners[0] + rectangle_corners[1]);
+    bottom_point =
+        0.5f * (rectangle_corners[2] + rectangle_corners[3]);
   } else {
-    top = 0.5f * (p[1] + p[2]);
-    bottom = 0.5f * (p[3] + p[0]);
+    top_point =
+        0.5f * (rectangle_corners[1] + rectangle_corners[2]);
+    bottom_point =
+        0.5f * (rectangle_corners[3] + rectangle_corners[0]);
   }
 
-  if (top.y > bottom.y) swap(top, bottom);
+  if (top_point.y > bottom_point.y)
+    swap(top_point, bottom_point);
 }
 
-void pairBars(const vector<Bar>& bars, vector<Armor>& out)
+void pairLightBars(const vector<Bar>& light_bars,
+                   vector<Armor>& armor_candidates)
 { 
-  struct Cand { int i, j; float score; float ratio; };
-  vector<Cand> cand;
+  struct PairCandidate {
+    int first_index;
+    int second_index;
+    float score;
+    float spacing_ratio;
+  };
 
-  for (size_t i = 0; i < bars.size(); ++i) {
-    for (size_t j = i + 1; j < bars.size(); ++j) {
-      const Bar& a = bars[i];
-      const Bar& b = bars[j];
-      if (a.red != b.red)
+  vector<PairCandidate> pair_candidates;
+
+  for (size_t first_index = 0;
+       first_index < light_bars.size();
+       ++first_index) {
+    for (size_t second_index = first_index + 1;
+         second_index < light_bars.size();
+         ++second_index) {
+      const Bar& first_bar = light_bars[first_index];
+      const Bar& second_bar = light_bars[second_index];
+
+      if (first_bar.is_red != second_bar.is_red)
         continue;
 
-      float avg_h = 0.5f * (a.h + b.h);
-      if (fabs(a.h - b.h) / avg_h > g_pair_height_ratio)
-        continue;  
-      if (fabs(a.c.y - b.c.y) > g_pair_dy_ratio * avg_h)
-        continue;  
-      if (angleDiff(a.angle, b.angle) > g_pair_angle_max)
-        continue;  
+      const float average_height =
+          0.5f * (first_bar.height + second_bar.height);
 
-      float dx = fabs(a.c.x - b.c.x);
-      if (dx < g_pair_dx_min * avg_h || dx > g_pair_dx_max * avg_h)
+      if (fabs(first_bar.height - second_bar.height) /
+          average_height >
+          g_max_bar_height_difference_ratio) {
         continue;  
+      }
 
-      float lo = a.c.x < b.c.x ? a.c.x : b.c.x;
-      float hi = a.c.x > b.c.x ? a.c.x : b.c.x;
-      float mid_y = 0.5f * (a.c.y + b.c.y);
-      bool crossed = false;
-      for (size_t k = 0; k < bars.size(); ++k) {
-        if (k == i || k == j) 
+      if (fabs(first_bar.center.y - second_bar.center.y) >
+          g_max_bar_vertical_offset_ratio * average_height) {
+        continue;  
+      }
+
+      if (angleDifference(first_bar.angle, second_bar.angle) >
+          g_max_bar_angle_difference) {
+        continue;  
+      }
+
+      const float horizontal_spacing =
+          fabs(first_bar.center.x - second_bar.center.x);
+
+      if (horizontal_spacing <
+              g_min_bar_spacing_ratio * average_height ||
+          horizontal_spacing >
+              g_max_bar_spacing_ratio * average_height) {
+        continue;  
+      }
+
+      const float left_boundary = min(
+          first_bar.center.x, second_bar.center.x);
+      const float right_boundary = max(
+          first_bar.center.x, second_bar.center.x);
+      const float middle_y =
+          0.5f * (first_bar.center.y + second_bar.center.y);
+
+      bool has_bar_between = false;
+      for (size_t bar_index = 0;
+           bar_index < light_bars.size();
+           ++bar_index) {
+        if (bar_index == first_index ||
+            bar_index == second_index) {
 	    continue;
-        if (bars[k].red != a.red) 
+        }
+
+        if (light_bars[bar_index].is_red != first_bar.is_red)
 	    continue;
-        if (bars[k].c.x > lo && bars[k].c.x < hi &&
-            fabs(bars[k].c.y - mid_y) < avg_h) {
-          crossed = true;
+
+        if (light_bars[bar_index].center.x > left_boundary &&
+            light_bars[bar_index].center.x < right_boundary &&
+            fabs(light_bars[bar_index].center.y - middle_y) <
+                average_height) {
+          has_bar_between = true;
           break;
         }
       }
-      if (crossed) 
-	      continue;
 
-      float ratio = dx / avg_h;
-      float score = angleDiff(a.angle, b.angle)
-                  + 0.5f * fabs(a.c.y - b.c.y) / avg_h
-                  + fabs(ratio - 3.8f);
-      cand.push_back({(int)i, (int)j, score, ratio});
+      if (has_bar_between)
+        continue;
+
+      const float spacing_ratio =
+          horizontal_spacing / average_height;
+      const float pair_score =
+          angleDifference(first_bar.angle, second_bar.angle) +
+          0.5f *
+              fabs(first_bar.center.y - second_bar.center.y) /
+              average_height +
+          fabs(spacing_ratio - 3.8f);
+
+      pair_candidates.push_back({
+          static_cast<int>(first_index),
+          static_cast<int>(second_index),
+          pair_score,
+          spacing_ratio});
     }
   }
 
-  sort(cand.begin(), cand.end(),
-       [](const Cand& x, const Cand& y) { return x.score < y.score; });
+  sort(pair_candidates.begin(), pair_candidates.end(),
+       [](const PairCandidate& first_candidate,
+          const PairCandidate& second_candidate) {
+         return first_candidate.score <
+                second_candidate.score;
+       });
 
-  vector<bool> used(bars.size(), false);
-  for (const auto& c : cand) {
-    if (used[c.i] || used[c.j]) 
-	continue;
-    used[c.i] = used[c.j] = true;
+  vector<bool> used_bars(light_bars.size(), false);
+  for (const auto& pair : pair_candidates) {
+    if (used_bars[pair.first_index] ||
+        used_bars[pair.second_index]) {
+      continue;
+    }
 
-    Armor a;
-    a.box = bars[c.i].rect.boundingRect() | bars[c.j].rect.boundingRect();
-    a.red = bars[c.i].red;
-    a.large = c.ratio >= g_large_ratio;
+    used_bars[pair.first_index] = true;
+    used_bars[pair.second_index] = true;
+
+    Armor armor;
+    armor.number = -1;
+    armor.confidence = 1.0f;
+
+    armor.bounding_box =
+        light_bars[pair.first_index]
+            .rotated_rect.boundingRect() |
+        light_bars[pair.second_index]
+            .rotated_rect.boundingRect();
+    armor.is_red = light_bars[pair.first_index].is_red;
+    armor.is_large =
+        pair.spacing_ratio >= g_large_armor_spacing_ratio;
     
-    const Bar& left = bars[c.i].c.x < bars[c.j].c.x ? bars[c.i] : bars[c.j];
-    const Bar& right = bars[c.i].c.x < bars[c.j].c.x ? bars[c.j] : bars[c.i];
+    const Bar& left_bar =
+        light_bars[pair.first_index].center.x <
+                light_bars[pair.second_index].center.x
+            ? light_bars[pair.first_index]
+            : light_bars[pair.second_index];
+    const Bar& right_bar =
+        light_bars[pair.first_index].center.x <
+                light_bars[pair.second_index].center.x
+            ? light_bars[pair.second_index]
+            : light_bars[pair.first_index];
 
-    Point2f lt, lb, rt, rb;
-    barEnds(left, lt, lb);
-    barEnds(right, rt, rb);
+    Point2f left_top;
+    Point2f left_bottom;
+    Point2f right_top;
+    Point2f right_bottom;
+    getLightBarEndpoints(left_bar, left_top, left_bottom);
+    getLightBarEndpoints(right_bar, right_top, right_bottom);
 
-    a.pts[0] = lt;
-    a.pts[1] = rt;
-    a.pts[2] = rb;
-    a.pts[3] = lb;
+    armor.corners[0] = left_top;
+    armor.corners[1] = right_top;
+    armor.corners[2] = right_bottom;
+    armor.corners[3] = left_bottom;
 
-    out.push_back(a);
+    armor_candidates.push_back(armor);
   }
 }  
 
 
 
-void infoCb(const sensor_msgs::CameraInfoConstPtr& msg)
+void cameraInfoCallback(const sensor_msgs::CameraInfoConstPtr& msg)
 {  
-  g_info = msg;
+  g_camera_info = msg;
   ROS_INFO_STREAM_ONCE("CameraInfo " << msg->width << "x" << msg->height
     << " frame=" << msg->header.frame_id
     << " fx=" << msg->K[0] << " fy=" << msg->K[4]
@@ -205,54 +325,97 @@ void infoCb(const sensor_msgs::CameraInfoConstPtr& msg)
     << " D_size=" << msg->D.size());
 } 
 
-void imageCb(const sensor_msgs::ImageConstPtr& msg)
+void imageCallback(const sensor_msgs::ImageConstPtr& msg)
 {  
-  cv_bridge::CvImageConstPtr cv_ptr;
+  cv_bridge::CvImageConstPtr cv_image;
  
   try {
-    cv_ptr = cv_bridge::toCvShare(msg, "bgr8");
+    cv_image = cv_bridge::toCvShare(msg, "bgr8");
   } catch (const cv_bridge::Exception& e) {
     ROS_ERROR("cv_bridge: %s", e.what());
     return;  
   }
 
-  ROS_INFO_STREAM_ONCE("image " << cv_ptr->image.cols << "x" << cv_ptr->image.rows
-    << " info_cached=" << (g_info ? "yes" : "no"));
+  ROS_INFO_STREAM_ONCE("image " << cv_image->image.cols << "x" << cv_image->image.rows
+    << " info_cached=" << (g_camera_info ? "yes" : "no"));
 
-  Mat debug = cv_ptr->image.clone();
-  Mat hsv, blue_mask, red_mask, red1, red2;
+  Mat debug_image = cv_image->image.clone();
+  vector<Bar> light_bars;
+  vector<Armor> armor_candidates;
 
-  cvtColor(cv_ptr->image, hsv, COLOR_BGR2HSV);
+  if (g_detector_mode == "traditional") {
+    Mat hsv, blue_mask, red_mask, red1, red2;
 
-  inRange(hsv, g_blue_lo, g_blue_hi, blue_mask);
+    cvtColor(cv_image->image, hsv, COLOR_BGR2HSV);
 
-  inRange(hsv, g_red_lo1, g_red_hi1, red1);
-  inRange(hsv, g_red_lo2, g_red_hi2, red2);
-  bitwise_or(red1, red2, red_mask);
+    inRange(hsv, g_blue_lower, g_blue_upper, blue_mask);
 
-  Mat k3 = getStructuringElement(MORPH_RECT, Size(3, 3));
-  Mat k5 = getStructuringElement(MORPH_RECT, Size(5, 5));
+    inRange(hsv, g_red_lower_1, g_red_upper_1, red1);
+    inRange(hsv, g_red_lower_2, g_red_upper_2, red2);
+    bitwise_or(red1, red2, red_mask);
 
-  morphologyEx(blue_mask, blue_mask, MORPH_OPEN, k3);
-  morphologyEx(blue_mask, blue_mask, MORPH_CLOSE, k5);
-  morphologyEx(red_mask, red_mask, MORPH_OPEN, k3);
-  morphologyEx(red_mask, red_mask, MORPH_CLOSE, k5);
+    Mat k3 = getStructuringElement(MORPH_RECT, Size(3, 3));
+    Mat k5 = getStructuringElement(MORPH_RECT, Size(5, 5));
 
-  vector<Bar> bars;
-  findBars(blue_mask, false, bars, g_blue_min_area);
-  findBars(red_mask, true, bars, g_red_min_area);
+    morphologyEx(blue_mask, blue_mask, MORPH_OPEN, k3);
+    morphologyEx(blue_mask, blue_mask, MORPH_CLOSE, k5);
+    morphologyEx(red_mask, red_mask, MORPH_OPEN, k3);
+    morphologyEx(red_mask, red_mask, MORPH_CLOSE, k5);
 
-  vector<Armor> armors;
-  pairBars(bars, armors);
+    extractLightBars(blue_mask, false, light_bars, g_blue_minimum_area);
+    extractLightBars(red_mask, true, light_bars, g_red_minimum_area);
 
-  vector<Point3f> obj_small = {
+    pairLightBars(light_bars, armor_candidates);
+  } else if (g_detector_mode == "nn") {
+    if (!g_neural_detector) {
+      ROS_ERROR_THROTTLE(1.0, "NNDetector is not initialized");
+    } else {
+      vector<NNCandidate> nn_candidates;
+
+      try {
+        g_neural_detector->detect(cv_image->image, nn_candidates);
+      } catch (const exception& e) {
+        ROS_ERROR_STREAM_THROTTLE(
+            1.0, "NN inference failed: " << e.what());
+      }
+
+      for (const auto& candidate : nn_candidates) {
+        Armor armor;
+        armor.bounding_box = candidate.bounding_box;
+        armor.is_red = candidate.is_red;
+        armor.is_large = false;
+        armor.number = candidate.armor_number;
+        armor.confidence = candidate.confidence;
+
+        for (int i = 0; i < 4; ++i)
+          armor.corners[i] = candidate.corners[i];
+
+        armor_candidates.push_back(armor);
+      }
+
+      if (!nn_candidates.empty()) {
+        static double total_ms = 0.0;
+        static int total_count = 0;
+
+        total_ms += g_neural_detector->lastInferenceMs();
+        ++total_count;
+
+        ROS_INFO_STREAM_THROTTLE(
+            2.0,
+            "NN time: " << total_ms / total_count
+            << " ms, candidates: " << nn_candidates.size());
+      }
+    }
+  }
+
+  vector<Point3f> small_armor_object_points = {
     Point3f(-0.060f, -0.0625f, 0),
     Point3f( 0.060f, -0.0625f, 0),
     Point3f( 0.060f,  0.0625f, 0),
     Point3f(-0.060f,  0.0625f, 0)
   };
 
-  vector<Point3f> obj_large = {
+  vector<Point3f> large_armor_object_points = {
     Point3f(-0.1175f, -0.0635f, 0),
     Point3f( 0.1175f, -0.0635f, 0),
     Point3f( 0.1175f,  0.0635f, 0),
@@ -260,182 +423,390 @@ void imageCb(const sensor_msgs::ImageConstPtr& msg)
   };
 
   
-  Mat K, D;
-  if (g_info) {
-    K = Mat(3, 3, CV_64F, const_cast<double*>(g_info->K.data())).clone();
-    D = Mat(g_info->D).clone();
+  Mat camera_matrix, distortion_coefficients;
+  if (g_camera_info) {
+    camera_matrix = Mat(
+        3,
+        3,
+        CV_64F,
+        const_cast<double*>(g_camera_info->K.data())).clone();
+    distortion_coefficients =
+        Mat(g_camera_info->D).clone();
   }
 
  
 
-  ft_detector::Detections dets;
-  dets.header = msg->header;
+  ft_detector::Detections detections_message;
+  detections_message.header = msg->header;
 
-  int id = 0;
-  for (auto& a : armors) {
+  int next_detection_id = 0;
+  for (auto& armor : armor_candidates) {
 
-        int armor_id = ++id;
+    const int frame_detection_id = ++next_detection_id;
 
-	if (g_info) {
-      	  vector<Point2f> img_pts(a.pts, a.pts + 4);
-      	        Mat rvec_s, tvec_s, rvec_l, tvec_l;
-      solvePnP(obj_small, img_pts, K, D, rvec_s, tvec_s, false, SOLVEPNP_IPPE);
-      solvePnP(obj_large, img_pts, K, D, rvec_l, tvec_l, false, SOLVEPNP_IPPE);
+	if (g_camera_info) {
+      vector<Point2f> image_points(
+          armor.corners, armor.corners + 4);
+      Mat small_rotation_vector;
+      Mat small_translation_vector;
+      Mat large_rotation_vector;
+      Mat large_translation_vector;
 
-      vector<Point2f> proj_s, proj_l;
-      projectPoints(obj_small, rvec_s, tvec_s, K, D, proj_s);
-      projectPoints(obj_large, rvec_l, tvec_l, K, D, proj_l);
+      solvePnP(
+          small_armor_object_points,
+          image_points,
+          camera_matrix,
+          distortion_coefficients,
+          small_rotation_vector,
+          small_translation_vector,
+          false,
+          SOLVEPNP_IPPE);
+      solvePnP(
+          large_armor_object_points,
+          image_points,
+          camera_matrix,
+          distortion_coefficients,
+          large_rotation_vector,
+          large_translation_vector,
+          false,
+          SOLVEPNP_IPPE);
 
-      double err_s = norm(img_pts, proj_s, NORM_L2);
-      double err_l = norm(img_pts, proj_l, NORM_L2);
+      vector<Point2f> projected_small_points, projected_large_points;
+      projectPoints(
+          small_armor_object_points,
+          small_rotation_vector,
+          small_translation_vector,
+          camera_matrix,
+          distortion_coefficients,
+          projected_small_points);
+      projectPoints(
+          large_armor_object_points,
+          large_rotation_vector,
+          large_translation_vector,
+          camera_matrix,
+          distortion_coefficients,
+          projected_large_points);
 
-      Mat rvec, tvec;
-      if (err_s <= err_l) {
-        a.large = false;
-        rvec = rvec_s;
-        tvec = tvec_s;
+      double small_reprojection_error = norm(image_points, projected_small_points, NORM_L2);
+      double large_reprojection_error = norm(image_points, projected_large_points, NORM_L2);
+
+      Mat selected_rotation_vector, selected_translation_vector;
+      if (small_reprojection_error <= large_reprojection_error) {
+        armor.is_large = false;
+        selected_rotation_vector = small_rotation_vector;
+        selected_translation_vector = small_translation_vector;
       } else {
-        a.large = true;
-        rvec = rvec_l;
-        tvec = tvec_l;
+        armor.is_large = true;
+        selected_rotation_vector = large_rotation_vector;
+        selected_translation_vector = large_translation_vector;
       }
 
-      ROS_INFO_STREAM_THROTTLE(0.5, "z=" << tvec.at<double>(2)
-        << " err_s=" << err_s << " err_l=" << err_l
-        << " large=" << a.large);
+      ROS_INFO_STREAM_THROTTLE(0.5, "z=" << selected_translation_vector.at<double>(2)
+        << " small_reprojection_error=" << small_reprojection_error
+        << " large_reprojection_error=" << large_reprojection_error
+        << " large=" << armor.is_large);
 	 
-      vector<Point3f> axis = {
+      vector<Point3f> coordinate_axis_object_points = {
       Point3f(0, 0, 0),
       Point3f(0.05f, 0, 0),
       Point3f(0, 0.05f, 0),
       Point3f(0, 0, 0.05f)
       };
       
-      vector<Point2f> axis_img;
+      vector<Point2f> projected_axis_points;
       
-      projectPoints(axis, rvec, tvec, K, D, axis_img);
-      line(debug, axis_img[0], axis_img[1], Scalar(0, 0, 255), 2);
-      line(debug, axis_img[0], axis_img[2], Scalar(0, 255, 0), 2);
-      line(debug, axis_img[0], axis_img[3], Scalar(255, 0, 0), 2);
+      projectPoints(
+          coordinate_axis_object_points,
+          selected_rotation_vector,
+          selected_translation_vector,
+          camera_matrix,
+          distortion_coefficients,
+          projected_axis_points);
+      line(debug_image, projected_axis_points[0], projected_axis_points[1], Scalar(0, 0, 255), 2);
+      line(debug_image, projected_axis_points[0], projected_axis_points[2], Scalar(0, 255, 0), 2);
+      line(debug_image, projected_axis_points[0], projected_axis_points[3], Scalar(255, 0, 0), 2);
 
-            Mat R;
-      Rodrigues(rvec, R);
+      Mat rotation_matrix;
+      Rodrigues(selected_rotation_vector, rotation_matrix);
 
-      tf2::Matrix3x3 tf_R(
-        R.at<double>(0,0), R.at<double>(0,1), R.at<double>(0,2),
-        R.at<double>(1,0), R.at<double>(1,1), R.at<double>(1,2),
-        R.at<double>(2,0), R.at<double>(2,1), R.at<double>(2,2));
+      tf2::Matrix3x3 tf_rotation_matrix(
+        rotation_matrix.at<double>(0, 0),
+        rotation_matrix.at<double>(0, 1),
+        rotation_matrix.at<double>(0, 2),
+        rotation_matrix.at<double>(1, 0),
+        rotation_matrix.at<double>(1, 1),
+        rotation_matrix.at<double>(1, 2),
+        rotation_matrix.at<double>(2, 0),
+        rotation_matrix.at<double>(2, 1),
+        rotation_matrix.at<double>(2, 2));
 
-      tf2::Quaternion q;
-      tf_R.getRotation(q);
-      q.normalize();
+      tf2::Quaternion orientation_quaternion;
+      tf_rotation_matrix.getRotation(orientation_quaternion);
+      orientation_quaternion.normalize();
 
-      geometry_msgs::TransformStamped tf_msg;
-      tf_msg.header.stamp = msg->header.stamp;
-      tf_msg.header.frame_id = g_info->header.frame_id;
-      tf_msg.child_frame_id = "armor_" + to_string(armor_id);
-      tf_msg.transform.translation.x = tvec.at<double>(0);
-      tf_msg.transform.translation.y = tvec.at<double>(1);
-      tf_msg.transform.translation.z = tvec.at<double>(2);
-      tf_msg.transform.rotation.x = q.x();
-      tf_msg.transform.rotation.y = q.y();
-      tf_msg.transform.rotation.z = q.z();
-      tf_msg.transform.rotation.w = q.w();
+      geometry_msgs::TransformStamped transform_message;
+      transform_message.header.stamp = msg->header.stamp;
+      transform_message.header.frame_id = g_camera_info->header.frame_id;
+      transform_message.child_frame_id =
+          "armor_" + to_string(frame_detection_id);
+      transform_message.transform.translation.x = selected_translation_vector.at<double>(0);
+      transform_message.transform.translation.y = selected_translation_vector.at<double>(1);
+      transform_message.transform.translation.z = selected_translation_vector.at<double>(2);
+      transform_message.transform.rotation.x =
+          orientation_quaternion.x();
+      transform_message.transform.rotation.y =
+          orientation_quaternion.y();
+      transform_message.transform.rotation.z =
+          orientation_quaternion.z();
+      transform_message.transform.rotation.w =
+          orientation_quaternion.w();
 
-            ft_detector::Detection d;
-      d.header = dets.header;
-      d.id = armor_id;
-      d.is_red = a.red;
-      d.is_large_armor = a.large;
-      d.pose.position.x = tvec.at<double>(0);
-      d.pose.position.y = tvec.at<double>(1);
-      d.pose.position.z = tvec.at<double>(2);
-      d.pose.orientation.x = q.x();
-      d.pose.orientation.y = q.y();
-      d.pose.orientation.z = q.z();
-      d.pose.orientation.w = q.w();
-      dets.detections.push_back(d);
+      ft_detector::Detection detection;
+      detection.header = detections_message.header;
+      detection.id = frame_detection_id;
+      detection.is_red = armor.is_red;
+      detection.is_large_armor = armor.is_large;
+      detection.number = armor.number;
+      detection.confidence = armor.confidence;
+      detection.pose.position.x =
+          selected_translation_vector.at<double>(0);
+      detection.pose.position.y =
+          selected_translation_vector.at<double>(1);
+      detection.pose.position.z =
+          selected_translation_vector.at<double>(2);
+      detection.pose.orientation.x =
+          orientation_quaternion.x();
+      detection.pose.orientation.y =
+          orientation_quaternion.y();
+      detection.pose.orientation.z =
+          orientation_quaternion.z();
+      detection.pose.orientation.w =
+          orientation_quaternion.w();
+      detections_message.detections.push_back(detection);
 
-      static tf2_ros::TransformBroadcaster tf_broadcaster;
-      tf_broadcaster.sendTransform(tf_msg);
+      static tf2_ros::TransformBroadcaster transform_broadcaster;
+      transform_broadcaster.sendTransform(transform_message);
 	}  
    
-    Scalar color = a.red ? Scalar(0, 0, 255) : Scalar(255, 0, 0);
-    rectangle(debug, a.box, color, 2);
-    string label = to_string(armor_id) + (a.large ? "L" : "S");
-    putText(debug, label, Point(a.box.x, a.box.y - 5),
-            FONT_HERSHEY_SIMPLEX, 0.7, color, 2);
+    const Scalar drawing_color =
+        armor.is_red ? Scalar(0, 0, 255)
+                     : Scalar(255, 0, 0);
+    rectangle(debug_image, armor.bounding_box, drawing_color, 2);
+    vector<Point> corner_polygon(
+        armor.corners, armor.corners + 4);
+    polylines(
+        debug_image, corner_polygon, true, drawing_color, 2);
+
+    string label;
+    if (armor.number >= 0) {
+      label = "NN ";
+      label += armor.is_red ? "R" : "B";
+      label += "#" + to_string(armor.number);
+      label += " " +
+               to_string(static_cast<int>(
+                   armor.confidence * 100.0f)) +
+               "%";
+    } else {
+      label = "T" + to_string(frame_detection_id);
+      label += armor.is_large ? "L" : "S";
+    }
+
+    putText(
+        debug_image,
+        label,
+        Point(armor.bounding_box.x, armor.bounding_box.y - 5),
+        FONT_HERSHEY_SIMPLEX,
+        0.7,
+        drawing_color,
+        2);
   }
 
-  for (const auto& b : bars) {
-    Point2f p[4];
-    b.rect.points(p);
-    for (int i = 0; i < 4; ++i)
-      line(debug, p[i], p[(i + 1) % 4],
-           b.red ? Scalar(0, 0, 255) : Scalar(0, 255, 0), 1);
+  for (const auto& light_bar : light_bars) {
+    Point2f rectangle_corners[4];
+    light_bar.rotated_rect.points(rectangle_corners);
+    for (int corner_index = 0; corner_index < 4; ++corner_index) {
+      line(
+          debug_image,
+          rectangle_corners[corner_index],
+          rectangle_corners[(corner_index + 1) % 4],
+          light_bar.is_red ? Scalar(0, 0, 255)
+                           : Scalar(0, 255, 0),
+          1);
+    }
   }
 
-  g_det_pub.publish(dets);
+  g_detection_publisher.publish(detections_message);
 
-  g_pub.publish(*cv_bridge::CvImage(msg->header, "bgr8", debug).toImageMsg());
+  g_debug_image_publisher.publish(
+      *cv_bridge::CvImage(
+          msg->header, "bgr8", debug_image).toImageMsg());
 }
 
-void reconfigureCb(ft_detector::DetectorConfig& config, uint32_t level)
+void dynamicReconfigureCallback(ft_detector::DetectorConfig& config, uint32_t level)
 {
-  g_blue_lo = Scalar(config.blue_h_min, config.blue_s_min, config.blue_v_min);
-  g_blue_hi = Scalar(config.blue_h_max, config.blue_s_max, config.blue_v_max);
-  g_red_lo1 = Scalar(config.red_h1_min, config.red_s_min, config.red_v_min);
-  g_red_hi1 = Scalar(config.red_h1_max, config.red_s_max, config.red_v_max);
-  g_red_lo2 = Scalar(config.red_h2_min, config.red_s_min, config.red_v_min);
-  g_red_hi2 = Scalar(config.red_h2_max, config.red_s_max, config.red_v_max);
+  g_blue_lower = Scalar(config.blue_h_min, config.blue_s_min, config.blue_v_min);
+  g_blue_upper = Scalar(config.blue_h_max, config.blue_s_max, config.blue_v_max);
+  g_red_lower_1 = Scalar(config.red_h1_min, config.red_s_min, config.red_v_min);
+  g_red_upper_1 = Scalar(config.red_h1_max, config.red_s_max, config.red_v_max);
+  g_red_lower_2 = Scalar(config.red_h2_min, config.red_s_min, config.red_v_min);
+  g_red_upper_2 = Scalar(config.red_h2_max, config.red_s_max, config.red_v_max);
 
-  g_blue_min_area = config.blue_min_area;
-  g_red_min_area = config.red_min_area;
-  g_pair_angle_max = config.pair_angle_max;
-  g_pair_dx_max = config.pair_dx_max;
+  g_blue_minimum_area = config.blue_min_area;
+  g_red_minimum_area = config.red_min_area;
+  g_max_bar_angle_difference = config.pair_angle_max;
+  g_max_bar_spacing_ratio = config.pair_dx_max;
 }
 
 int main(int argc, char** argv)
 {
   ros::init(argc, argv, "image_node");
-  ros::NodeHandle nh;
+  ros::NodeHandle node_handle;
 
-    ros::NodeHandle pnh("~");
-  vector<int> v;
+  ros::NodeHandle private_node_handle("~");
+  vector<int> threshold_values;
 
-  if (pnh.getParam("blue_lo", v) && v.size() == 3)
-    g_blue_lo = Scalar(v[0], v[1], v[2]);
-  if (pnh.getParam("blue_hi", v) && v.size() == 3)
-    g_blue_hi = Scalar(v[0], v[1], v[2]);
-  if (pnh.getParam("red_lo1", v) && v.size() == 3)
-    g_red_lo1 = Scalar(v[0], v[1], v[2]);
-  if (pnh.getParam("red_hi1", v) && v.size() == 3)
-    g_red_hi1 = Scalar(v[0], v[1], v[2]);
-  if (pnh.getParam("red_lo2", v) && v.size() == 3)
-    g_red_lo2 = Scalar(v[0], v[1], v[2]);
-  if (pnh.getParam("red_hi2", v) && v.size() == 3)
-    g_red_hi2 = Scalar(v[0], v[1], v[2]);
+  if (private_node_handle.getParam("blue_lo", threshold_values) &&
+      threshold_values.size() == 3) {
+    g_blue_lower = Scalar(
+        threshold_values[0],
+        threshold_values[1],
+        threshold_values[2]);
+  }
+  if (private_node_handle.getParam("blue_hi", threshold_values) &&
+      threshold_values.size() == 3) {
+    g_blue_upper = Scalar(
+        threshold_values[0],
+        threshold_values[1],
+        threshold_values[2]);
+  }
+  if (private_node_handle.getParam("red_lo1", threshold_values) &&
+      threshold_values.size() == 3) {
+    g_red_lower_1 = Scalar(
+        threshold_values[0],
+        threshold_values[1],
+        threshold_values[2]);
+  }
+  if (private_node_handle.getParam("red_hi1", threshold_values) &&
+      threshold_values.size() == 3) {
+    g_red_upper_1 = Scalar(
+        threshold_values[0],
+        threshold_values[1],
+        threshold_values[2]);
+  }
+  if (private_node_handle.getParam("red_lo2", threshold_values) &&
+      threshold_values.size() == 3) {
+    g_red_lower_2 = Scalar(
+        threshold_values[0],
+        threshold_values[1],
+        threshold_values[2]);
+  }
+  if (private_node_handle.getParam("red_hi2", threshold_values) &&
+      threshold_values.size() == 3) {
+    g_red_upper_2 = Scalar(
+        threshold_values[0],
+        threshold_values[1],
+        threshold_values[2]);
+  }
 
-  pnh.param("blue_min_area", g_blue_min_area, 15);
-  pnh.param("red_min_area", g_red_min_area, 20);
-  pnh.param("pair_height_ratio", g_pair_height_ratio, 0.4);
-  pnh.param("pair_dy_ratio", g_pair_dy_ratio, 0.5);
-  pnh.param("pair_angle_max", g_pair_angle_max, 10.0);
-  pnh.param("pair_dx_min", g_pair_dx_min, 1.8);
-  pnh.param("pair_dx_max", g_pair_dx_max, 8.6);
-  pnh.param("large_ratio", g_large_ratio, 3.9);
+  private_node_handle.param(
+      "blue_min_area", g_blue_minimum_area, 15);
+  private_node_handle.param(
+      "red_min_area", g_red_minimum_area, 20);
+  private_node_handle.param(
+      "pair_height_ratio",
+      g_max_bar_height_difference_ratio,
+      0.4);
+  private_node_handle.param(
+      "pair_dy_ratio",
+      g_max_bar_vertical_offset_ratio,
+      0.5);
+  private_node_handle.param(
+      "pair_angle_max",
+      g_max_bar_angle_difference,
+      10.0);
+  private_node_handle.param(
+      "pair_dx_min", g_min_bar_spacing_ratio, 1.8);
+  private_node_handle.param(
+      "pair_dx_max", g_max_bar_spacing_ratio, 8.6);
+  private_node_handle.param(
+      "large_ratio", g_large_armor_spacing_ratio, 3.9);
 
-  image_transport::ImageTransport it(nh);
+  private_node_handle.param(
+      "detector_mode",
+      g_detector_mode,
+      string("traditional"));
+  private_node_handle.param(
+      "nn_model_path", g_nn_model_path, string(""));
+  private_node_handle.param(
+      "nn_color_threshold",
+      g_nn_color_threshold,
+      0.5f);
+  private_node_handle.param(
+      "nn_number_threshold",
+      g_nn_number_threshold,
+      0.5f);
+  private_node_handle.param(
+      "nn_confidence_threshold",
+      g_nn_confidence_threshold,
+      0.5f);
+  private_node_handle.param(
+      "nn_nms_iou", g_nn_nms_iou, 0.45f);
 
-  g_pub = it.advertise("/ft/debug/image", 1);
-  g_det_pub = nh.advertise<ft_detector::Detections>("/ft/detection", 1);
+  if (g_detector_mode != "traditional" && g_detector_mode != "nn") {
+    ROS_FATAL_STREAM("detector_mode must be traditional or nn, got: "
+                     << g_detector_mode);
+    return 1;
+  }
 
-  image_transport::TransportHints hints("compressed", ros::TransportHints(), nh);
-  image_transport::Subscriber sub_img =
-  it.subscribe("/hk_camera/image_raw", 1, imageCb, hints);
-  ros::Subscriber sub_info = nh.subscribe("/hk_camera/camera_info", 1, infoCb);
-  dynamic_reconfigure::Server<ft_detector::DetectorConfig> server;
-  server.setCallback(boost::bind(&reconfigureCb, _1, _2));
+  if (g_detector_mode == "nn") {
+    if (g_nn_model_path.empty()) {
+      ROS_FATAL("nn_model_path is empty");
+      return 1;
+    }
+
+    try {
+      g_neural_detector.reset(new NNDetector(
+          g_nn_model_path,
+          g_nn_color_threshold,
+          g_nn_number_threshold,
+          g_nn_confidence_threshold,
+          g_nn_nms_iou,
+          2));
+      ROS_INFO_STREAM("NN model loaded: " << g_nn_model_path);
+    } catch (const exception& e) {
+      ROS_FATAL_STREAM("failed to load NN model: " << e.what());
+      return 1;
+    }
+  }
+
+  image_transport::ImageTransport image_transport_interface(
+      node_handle);
+
+  g_debug_image_publisher =
+      image_transport_interface.advertise("/ft/debug/image", 1);
+  g_detection_publisher =
+      node_handle.advertise<ft_detector::Detections>(
+          "/ft/detection", 1);
+
+  image_transport::TransportHints transport_hints(
+      "compressed",
+      ros::TransportHints(),
+      node_handle);
+  image_transport::Subscriber image_subscriber =
+      image_transport_interface.subscribe(
+          "/hk_camera/image_raw",
+          1,
+          imageCallback,
+          transport_hints);
+  ros::Subscriber camera_info_subscriber =
+      node_handle.subscribe(
+          "/hk_camera/camera_info",
+          1,
+          cameraInfoCallback);
+  dynamic_reconfigure::Server<ft_detector::DetectorConfig>
+      reconfigure_server;
+  reconfigure_server.setCallback(
+      boost::bind(&dynamicReconfigureCallback, _1, _2));
 
   ros::spin();
   return 0; 

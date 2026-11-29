@@ -3,10 +3,15 @@
     
    <node pkg="ft_detector" type="image_node" name="image_node" output="screen">
        <rosparam command="load" file="$(find ft_detector)/config/ft_detector.yaml"/>
-   </node>
+   <param name="nn_model_path" value="$(find ft_detector)/config/armor.onnx"/>
+ </node>
   
    <node pkg="ft_detector" type="tracker_node" name="tracker_node" output="screen">
      <rosparam command="load" file="$(find ft_detector)/config/ft_detector.yaml"/>
+   </node>
+
+   <node pkg="ft_detector" type="target_node" name="target_node" output="screen">
+      <rosparam command="load" file="$(find ft_detector)/config/ft_detector.yaml"/>
    </node>
  
    <node pkg="rviz" type="rviz" name="rviz"

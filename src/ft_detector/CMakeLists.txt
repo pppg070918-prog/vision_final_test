@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.0.2)
 project(ft_detector)
 
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
 ## Compile as C++11, supported in ROS Kinetic and newer
 # add_compile_options(-std=c++11)
 
@@ -24,6 +28,27 @@ find_package(catkin REQUIRED COMPONENTS
 )
 
 find_package(OpenCV REQUIRED)
+
+option(BUILD_ONNX_PROBE "Build the standalone ONNX Runtime probe" OFF)
+set(ONNXRUNTIME_ROOT "/usr/local" CACHE PATH "ONNX Runtime installation root")
+
+find_path(ONNXRUNTIME_INCLUDE_DIR
+  NAMES onnxruntime_cxx_api.h
+  HINTS
+    ${ONNXRUNTIME_ROOT}/include/onnxruntime
+    ${ONNXRUNTIME_ROOT}/include
+)
+find_library(ONNXRUNTIME_LIBRARY
+  NAMES onnxruntime
+  HINTS ${ONNXRUNTIME_ROOT}/lib
+)
+
+if(ONNXRUNTIME_INCLUDE_DIR AND ONNXRUNTIME_LIBRARY)
+  message(STATUS "ONNX Runtime headers: ${ONNXRUNTIME_INCLUDE_DIR}")
+  message(STATUS "ONNX Runtime library: ${ONNXRUNTIME_LIBRARY}")
+else()
+  message(WARNING "ONNX Runtime was not found. Neural-network inference targets are unavailable.")
+endif()
 
 ## System dependencies are found with CMake's conventions
 # find_package(Boost REQUIRED COMPONENTS system)
@@ -64,6 +89,7 @@ add_message_files(
    Detection.msg
    Detections.msg
    Track.msg
+   TargetSelect.msg
  )
 
 ## Generate services in the 'srv' folder
@@ -145,6 +171,10 @@ include_directories(
   ${opencv_INCLUDE_DIRS}
 )
 
+if(ONNXRUNTIME_INCLUDE_DIR)
+  include_directories(${ONNXRUNTIME_INCLUDE_DIR})
+endif()
+
 ## Declare a C++ library
 # add_library(${PROJECT_NAME}
 #   src/${PROJECT_NAME}/ft_detector.cpp
@@ -159,13 +189,18 @@ include_directories(
 ## With catkin_make all packages are built within a single CMake context
 ## The recommended prefix ensures that target names across packages don't collide
 
-add_executable(image_node src/image_node.cpp)
+add_executable(image_node
+  src/image_node.cpp
+  src/nn_detector.cpp
+)
 
 add_dependencies(image_node ${PROJECT_NAME}_gencfg)
 
 add_executable(tracker_node src/tracker_node.cpp)
 target_link_libraries(tracker_node ${catkin_LIBRARIES} ${OpenCV_LIBS})
 add_dependencies(tracker_node ${PROJECT_NAME}_generate_messages_cpp)
+
+add_executable(target_node src/target_node.cpp)
 
 ## Rename C++ executable without prefix
 ## The above recommended prefix causes long target names, the following renames the
@@ -182,6 +217,35 @@ add_dependencies(tracker_node ${PROJECT_NAME}_generate_messages_cpp)
      ${catkin_LIBRARIES}
      ${OpenCV_LIBS}
  )
+
+target_link_libraries(target_node
+  ${catkin_LIBRARIES}
+  ${OpenCV_LIBS}
+)
+add_dependencies(target_node
+  ${PROJECT_NAME}_generate_messages_cpp
+)
+
+if(ONNXRUNTIME_LIBRARY)
+  target_link_libraries(image_node ${ONNXRUNTIME_LIBRARY})
+endif()
+
+if(BUILD_ONNX_PROBE)
+  if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/onnx_probe.cpp")
+    message(FATAL_ERROR "src/onnx_probe.cpp was not found")
+  endif()
+  if(NOT ONNXRUNTIME_INCLUDE_DIR OR NOT ONNXRUNTIME_LIBRARY)
+    message(FATAL_ERROR "ONNX Runtime must be installed before building onnx_probe")
+  endif()
+
+  add_executable(onnx_probe src/onnx_probe.cpp)
+  target_compile_features(onnx_probe PRIVATE cxx_std_17)
+  target_include_directories(onnx_probe PRIVATE ${ONNXRUNTIME_INCLUDE_DIR})
+  target_link_libraries(onnx_probe
+    ${ONNXRUNTIME_LIBRARY}
+    ${OpenCV_LIBS}
+  )
+endif()
 
 #############
 ## Install ##

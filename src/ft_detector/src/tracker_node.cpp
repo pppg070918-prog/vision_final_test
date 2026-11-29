@@ -4,171 +4,206 @@
 #include <visualization_msgs/Marker.h>
 #include <cmath>
 
-ros::Publisher g_track_pub;
-ros::Publisher g_marker_pub;
+ros::Publisher g_track_publisher;
+ros::Publisher g_marker_publisher;
 
-double g_alpha = 0.2;
-double g_beta  = 0.003;
-double g_T     = 0.1;
-double g_gate  = 1.0;
-double g_timeout = 0.5;
+double g_tracking_alpha = 0.2;
+double g_tracking_beta  = 0.003;
+double g_prediction_time     = 0.1;
+double g_association_gate  = 1.0;
+double g_track_timeout = 0.5;
 
-bool g_valid = false;
-int g_id = -1;
-int g_next_id = 1;
+bool g_track_valid = false;
+int g_track_id = -1;
+int g_next_track_id = 1;
 
-double g_px = 0, g_py = 0, g_pz = 0;
-double g_vx = 0, g_vy = 0, g_vz = 0;
+double g_position_x = 0, g_position_y = 0, g_position_z = 0;
+double g_velocity_x = 0, g_velocity_y = 0, g_velocity_z = 0;
 
-ros::Time g_last_stamp;
-ros::Time g_last_seen;
+ros::Time g_previous_stamp;
+ros::Time g_last_observed_stamp;
 
-void detectionCb(const ft_detector::DetectionsConstPtr& msg)
+void detectionCallback(const ft_detector::DetectionsConstPtr& msg)
 {
-  double dt = 0.0;
-  bool time_jump = false;
+  double elapsed_seconds = 0.0;
+  bool discontinuous_time = false;
 
-  if (!g_last_stamp.isZero()) {
-  dt = (msg->header.stamp - g_last_stamp).toSec();
-  if (dt < 0.0 || dt > 0.2) {
-    time_jump = true;
-  }
-}
-
-if (time_jump) {
-  g_valid = false;
-  g_id = -1;
-
-  g_px = g_py = g_pz = 0.0;
-  g_vx = g_vy = g_vz = 0.0;
-  g_last_seen = ros::Time();
-
-  dt = 0.0;
-}
-
-g_last_stamp = msg->header.stamp;
-
-  if (g_valid && dt > 0.0) {
-    g_px += g_vx * dt;
-    g_py += g_vy * dt;
-    g_pz += g_vz * dt;
+  if (!g_previous_stamp.isZero()) {
+    elapsed_seconds =
+        (msg->header.stamp - g_previous_stamp).toSec();
+    discontinuous_time =
+        elapsed_seconds < 0.0 || elapsed_seconds > 0.2;
   }
 
-  int best = -1;
-  double best_dist = 1e9;
+  if (discontinuous_time) {
+    g_track_valid = false;
+    g_track_id = -1;
 
-  if (!g_valid) {
+    g_position_x = g_position_y = g_position_z = 0.0;
+    g_velocity_x = g_velocity_y = g_velocity_z = 0.0;
+    g_last_observed_stamp = ros::Time();
+
+    elapsed_seconds = 0.0;
+  }
+
+  g_previous_stamp = msg->header.stamp;
+
+  if (g_track_valid && elapsed_seconds > 0.0) {
+    g_position_x += g_velocity_x * elapsed_seconds;
+    g_position_y += g_velocity_y * elapsed_seconds;
+    g_position_z += g_velocity_z * elapsed_seconds;
+  }
+
+  int best_detection_index = -1;
+  double best_association_distance = 1e9;
+
+  if (!g_track_valid) {
     if (!msg->detections.empty())
-      best = 0;
+      best_detection_index = 0;
   } else {
-    for (size_t i = 0; i < msg->detections.size(); ++i) {
-      const auto& d = msg->detections[i];
-      double dx = d.pose.position.x - g_px;
-      double dy = d.pose.position.y - g_py;
-      double dz = d.pose.position.z - g_pz;
-      double dist = sqrt(dx * dx + dy * dy + dz * dz);
-      if (dist < best_dist) {
-        best_dist = dist;
-        best = (int)i;
+    for (size_t detection_index = 0;
+         detection_index < msg->detections.size();
+         ++detection_index) {
+      const auto& detection = msg->detections[detection_index];
+      const double difference_x =
+          detection.pose.position.x - g_position_x;
+      const double difference_y =
+          detection.pose.position.y - g_position_y;
+      const double difference_z =
+          detection.pose.position.z - g_position_z;
+      const double association_distance =
+          sqrt(difference_x * difference_x +
+               difference_y * difference_y +
+               difference_z * difference_z);
+
+      if (association_distance < best_association_distance) {
+        best_association_distance = association_distance;
+        best_detection_index = static_cast<int>(detection_index);
       }
     }
   }
 
-  bool tracking = false;
+  bool has_current_observation = false;
 
-  if (best >= 0 && (!g_valid || best_dist < g_gate)) {
-    const auto& d = msg->detections[best];
+  if (best_detection_index >= 0 &&
+      (!g_track_valid ||
+       best_association_distance < g_association_gate)) {
+    const auto& detection =
+        msg->detections[best_detection_index];
 
-    if (!g_valid) {
-      g_px = d.pose.position.x;
-      g_py = d.pose.position.y;
-      g_pz = d.pose.position.z;
-      g_vx = g_vy = g_vz = 0.0;
-      g_valid = true;
-      g_id = g_next_id++;
+    if (!g_track_valid) {
+      g_position_x = detection.pose.position.x;
+      g_position_y = detection.pose.position.y;
+      g_position_z = detection.pose.position.z;
+      g_velocity_x = g_velocity_y = g_velocity_z = 0.0;
+      g_track_valid = true;
+      g_track_id = g_next_track_id++;
     } else {
-      double rx = d.pose.position.x - g_px;
-      double ry = d.pose.position.y - g_py;
-      double rz = d.pose.position.z - g_pz;
+      const double innovation_x =
+          detection.pose.position.x - g_position_x;
+      const double innovation_y =
+          detection.pose.position.y - g_position_y;
+      const double innovation_z =
+          detection.pose.position.z - g_position_z;
 
-      g_px += g_alpha * rx;
-      g_py += g_alpha * ry;
-      g_pz += g_alpha * rz;
+      g_position_x += g_tracking_alpha * innovation_x;
+      g_position_y += g_tracking_alpha * innovation_y;
+      g_position_z += g_tracking_alpha * innovation_z;
 
-      if (dt > 1e-4) {
-        g_vx += g_beta * rx / dt;
-        g_vy += g_beta * ry / dt;
-        g_vz += g_beta * rz / dt;
+      if (elapsed_seconds > 1e-4) {
+        g_velocity_x +=
+            g_tracking_beta * innovation_x / elapsed_seconds;
+        g_velocity_y +=
+            g_tracking_beta * innovation_y / elapsed_seconds;
+        g_velocity_z +=
+            g_tracking_beta * innovation_z / elapsed_seconds;
       }
     }
 
-    g_last_seen = msg->header.stamp;
-    tracking = true;
+    g_last_observed_stamp = msg->header.stamp;
+    has_current_observation = true;
   }
 
-  if (g_valid && !tracking &&
-      (msg->header.stamp - g_last_seen).toSec() > g_timeout) {
-    g_valid = false;
-    g_id = -1;
+  if (g_track_valid && !has_current_observation &&
+      (msg->header.stamp - g_last_observed_stamp).toSec() > g_track_timeout) {
+    g_track_valid = false;
+    g_track_id = -1;
   }
 
-  double px_pred = g_px + g_vx * g_T;
-  double py_pred = g_py + g_vy * g_T;
-  double pz_pred = g_pz + g_vz * g_T;
+  const double predicted_position_x =
+      g_position_x + g_velocity_x * g_prediction_time;
+  const double predicted_position_y =
+      g_position_y + g_velocity_y * g_prediction_time;
+  const double predicted_position_z =
+      g_position_z + g_velocity_z * g_prediction_time;
 
-  ft_detector::Track out;
-  out.header = msg->header;
-  out.id = g_id;
-  out.tracking = tracking;
+  ft_detector::Track track_message;
+  track_message.header = msg->header;
+  track_message.id = g_track_id;
+  track_message.tracking = has_current_observation;
 
-  out.position.x = g_px;
-  out.position.y = g_py;
-  out.position.z = g_pz;
+  track_message.position.x = g_position_x;
+  track_message.position.y = g_position_y;
+  track_message.position.z = g_position_z;
 
-  out.velocity.x = g_vx;
-  out.velocity.y = g_vy;
-  out.velocity.z = g_vz;
+  track_message.velocity.x = g_velocity_x;
+  track_message.velocity.y = g_velocity_y;
+  track_message.velocity.z = g_velocity_z;
 
-  out.position_predict.x = px_pred;
-  out.position_predict.y = py_pred;
-  out.position_predict.z = pz_pred;
+  track_message.position_predict.x = predicted_position_x;
+  track_message.position_predict.y = predicted_position_y;
+  track_message.position_predict.z = predicted_position_z;
 
-  g_track_pub.publish(out);
+  g_track_publisher.publish(track_message);
 
-  visualization_msgs::Marker m;
-  m.header = msg->header;
-  m.ns = "track";
-  m.id = 0;
-  m.type = visualization_msgs::Marker::SPHERE;
-  m.action = g_valid ? visualization_msgs::Marker::ADD
-                     : visualization_msgs::Marker::DELETE;
-  m.pose.position = out.position_predict;
-  m.pose.orientation.w = 1.0;
-  m.scale.x = m.scale.y = m.scale.z = 0.05;
-  m.color.r = 1.0;
-  m.color.g = 0.0;
-  m.color.b = 0.0;
-  m.color.a = 1.0;
-  g_marker_pub.publish(m);
+  visualization_msgs::Marker prediction_marker;
+  prediction_marker.header = msg->header;
+  prediction_marker.ns = "track";
+  prediction_marker.id = 0;
+  prediction_marker.type = visualization_msgs::Marker::SPHERE;
+  prediction_marker.action =
+      g_track_valid ? visualization_msgs::Marker::ADD
+                    : visualization_msgs::Marker::DELETE;
+  prediction_marker.pose.position =
+      track_message.position_predict;
+  prediction_marker.pose.orientation.w = 1.0;
+  prediction_marker.scale.x = 0.05;
+  prediction_marker.scale.y = 0.05;
+  prediction_marker.scale.z = 0.05;
+  prediction_marker.color.r = 1.0;
+  prediction_marker.color.g = 0.0;
+  prediction_marker.color.b = 0.0;
+  prediction_marker.color.a = 1.0;
+  g_marker_publisher.publish(prediction_marker);
 }
 
 int main(int argc, char** argv)
 {
   
   ros::init(argc, argv, "tracker_node");
-  ros::NodeHandle nh;
+  ros::NodeHandle node_handle;
 
-  ros::NodeHandle pnh("~");
+  ros::NodeHandle private_node_handle("~");
 
-  pnh.param("track_alpha", g_alpha, g_alpha);
-  pnh.param("track_beta", g_beta, g_beta);
-  pnh.param("track_gate", g_gate, g_gate);
-  pnh.param("track_predict_T", g_T, g_T);
-  pnh.param("track_timeout", g_timeout, g_timeout);
+  private_node_handle.param(
+      "track_alpha", g_tracking_alpha, g_tracking_alpha);
+  private_node_handle.param(
+      "track_beta", g_tracking_beta, g_tracking_beta);
+  private_node_handle.param(
+      "track_gate", g_association_gate, g_association_gate);
+  private_node_handle.param(
+      "track_predict_T", g_prediction_time, g_prediction_time);
+  private_node_handle.param(
+      "track_timeout", g_track_timeout, g_track_timeout);
 
-  g_track_pub = nh.advertise<ft_detector::Track>("/ft/track", 1);
-  g_marker_pub = nh.advertise<visualization_msgs::Marker>("/ft/debug/marker", 1);
-  ros::Subscriber sub = nh.subscribe("/ft/detection", 1, detectionCb);
+  g_track_publisher =
+      node_handle.advertise<ft_detector::Track>("/ft/track", 1);
+  g_marker_publisher =
+      node_handle.advertise<visualization_msgs::Marker>(
+          "/ft/debug/marker", 1);
+  ros::Subscriber detection_subscriber =
+      node_handle.subscribe(
+          "/ft/detection", 1, detectionCallback);
 
   ros::spin();
   return 0;

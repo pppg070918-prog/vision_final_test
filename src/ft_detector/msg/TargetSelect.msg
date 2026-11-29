@@ -1,0 +1,9 @@
+std_msgs/Header header
+bool valid
+int32 target_id
+geometry_msgs/Point center
+float64 phase
+float64 angular_velocity
+geometry_msgs/Point position
+geometry_msgs/Point position_predict
+geometry_msgs/Point position_predict_linear
