@@ -1,5 +1,4 @@
 #include "nn_detector.h"
-
 #include <algorithm>
 #include <array>
 #include <chrono>
